@@ -9,7 +9,89 @@
 - Requires and works with mongoose
 - Built specifically for MongoDB with aggregation features
 - Scalable architecture to support millions of operations
-- Supports wildcard resources for a lighter database
+- Supports wildcard resources (`posts/*`, where each `*` matches one or more characters) for a lighter database
+
+## Breaking changes in v4
+
+v4 is a security release. Upgrade from any earlier version.
+
+- **Input validation.** User ids, roles, resources and permissions must be strings, finite numbers, bigints or ObjectIds. Anything else (objects such as `{ $ne: null }`, `null`, `NaN`) throws a `TypeError`, where earlier versions passed it straight into MongoDB queries. User ids are stored and returned as strings in both backends.
+- **`isAllowed` requires every requested permission.** Earlier versions counted matching grant rows, so two roles granting `read` satisfied a request for `['read', 'delete']`. Requesting an empty list of permissions now returns `false`.
+- **Wildcard resources are glob patterns, not regular expressions.** Each `*` matches one or more characters, and every other character is literal (`v1.admin/*` no longer matches `v1Xadmin/x`). Wildcard grants also require every requested permission and combine with exact grants. A `*` permission on a wildcard resource grants every permission on matching resources.
+- **Wildcard grants are flagged.** Grants whose resource contains `*` are stored with `wildcard: true` (and every other grant with `wildcard: false`), indexed by role, so wildcard checks only read wildcard rows. Grants written by v3 are read too and flagged on first use; the migration (see below) flags them all at once.
+- **`isRole` and `roleUsersIncludingInheritedRoles` no longer include sibling roles.** Earlier versions on the mongoose backend also counted roles that only shared another parent with a child role.
+- **`areAnyRolesAllowed`** no longer treats duplicate grant rows as distinct permissions.
+- **Unique indexes** on `acl_allows` (`role`, `resource`, `permission`), `acl_role_users` (`name`, `userId`) and `acl_role_parents` (`role`) stop concurrent writes from creating duplicate rows.
+- **In-memory backend:** role parent cycles no longer recurse forever, and returned documents are copies that cannot change the stored ACL.
+
+## Migrating from v3 to v4
+
+Follow these steps in order. Steps 1 and 2 are code changes. Step 3 is a one-time database migration and applies only to the mongoose backend: in-memory users can stop after step 2.
+
+### Step 1: Pass plain values
+
+Everything you pass as a user id, role, resource or permission must be a string or a number (bigints and ObjectIds work too). If you pass request input straight through, such as `req.query.userId`, make sure it is a string and not an object.
+
+If you use numeric user ids with the in-memory backend, note that functions such as `roleUsers` now return them as strings, as the mongoose backend always did.
+
+### Step 2: Check your wildcard resources
+
+If any of your grants use regular expression syntax in the resource (`.`, `+`, `(...)` and so on), rewrite them with `*`. In v4 each `*` matches one or more characters and every other character is literal.
+
+### Step 3: Migrate the database (mongoose backend only)
+
+The migration does the following:
+
+- removes duplicate rows that v3 could create under concurrent writes (duplicate role-parent documents are merged, so no inheritance is lost);
+- drops the v3 indexes;
+- marks which grants are wildcard grants;
+- builds the v4 indexes, including the unique ones.
+
+There are three ways to run it, and all three do exactly the same thing. Pick whichever fits how you deploy. Each one is safe to run as many times as you like, including from several machines at once: once the database is migrated, running it again changes nothing.
+
+**Option A: from your code, with `hakki.migrate()`**
+
+Call it once after connecting, for example in a startup or release script:
+
+```js
+const mongoose = require('mongoose')
+const hakki = require('hakki')({ backend: 'mongoose' })
+
+await mongoose.connect('mongodb://localhost:27017/acl')
+await hakki.migrate()
+```
+
+**Option B: from a CI/CD pipeline, with the `hakki-migrate` command**
+
+hakki ships a command that connects, migrates and exits. It exits with a non-zero code on failure, so a failed migration fails the pipeline step. Run it from your project, where `mongoose` is installed:
+
+```bash
+npx hakki-migrate "mongodb://user:pass@host:27017/acl"
+
+# or take the connection string from the environment
+MONGODB_URI="mongodb://user:pass@host:27017/acl" npx hakki-migrate
+```
+
+**Option C: by hand, with the mongosh script**
+
+For running the migration directly against the database, without Node.js:
+
+```bash
+mongosh "mongodb://user:pass@host:27017/acl" node_modules/hakki/scripts/migrate-v3-to-v4.mongosh.js
+```
+
+If hakki is not installed where you run `mongosh`, copy [`scripts/migrate-v3-to-v4.mongosh.js`](scripts/migrate-v3-to-v4.mongosh.js) from this repository.
+
+Each option prints `hakki: database is on the v4 layout` when it is done.
+
+### Rolling deploys
+
+v3 and v4 instances can share the same database while you roll out, so you do not need downtime:
+
+1. Deploy v4 to your instances as usual. v4 gives correct answers on an unmigrated database: it ignores duplicate rows when checking permissions, and it reads wildcard grants written by v3 instances and marks them as it goes.
+2. Run the migration (step 3) once the last v3 instance is gone. You can also run it during the rollout: if a v3 instance writes a duplicate in the meantime, the migration cleans up again and retries.
+
+Until the migration has run, the old v3 indexes stay in place alongside the new ones. If the database still has duplicate rows, Mongoose cannot build the new unique indexes and reports this through the model's `index` event. Neither affects access checks, and the migration clears both.
 
 ## Breaking changes in v3
 

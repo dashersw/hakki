@@ -2,6 +2,8 @@ const test = require('ava')
 const mongoose = require('mongoose')
 const hakki = require('../')
 const randomstring = require('randomstring')
+const { execFile } = require('child_process')
+const execFileAsync = require('util').promisify(execFile)
 
 const models = require('../lib/models')
 
@@ -569,6 +571,338 @@ function runTests (type) {
     t.deepEqual(users2.sort(), ['user2', 'user3'])
     t.false(users.includes('randomUser'))
     t.is(users3.length, 0)
+  })
+
+  test.serial(`${type}: isAllowed requires every requested permission even when roles overlap`, async t => {
+    await hakki.allow('editor', 'posts', 'read')
+    await hakki.allow('viewer', 'posts', 'read')
+    await hakki.addUserRoles('overlap', ['editor', 'viewer'])
+
+    t.true(await hakki.isAllowed('overlap', 'posts', 'read'))
+    t.false(await hakki.isAllowed('overlap', 'posts', ['read', 'delete']))
+    t.true(await hakki.isAllowed('overlap', 'posts', ['read', 'read']))
+    t.false(await hakki.isAllowed('overlap', 'posts', []))
+
+    await hakki.allow('member', 'docs', 'read')
+    await hakki.allow('staff', 'docs', 'read')
+    await hakki.addRoleParents('staff', 'member')
+    await hakki.addUserRoles('inherits', 'staff')
+
+    t.false(await hakki.isAllowed('inherits', 'docs', ['read', 'write']))
+    t.true(await hakki.isAllowed('inherits', 'docs', 'read'))
+  })
+
+  test.serial(`${type}: wildcard resources require every requested permission`, async t => {
+    await hakki.allow('reader', 'files/*', 'read')
+    await hakki.allow('reader', 'files/x', 'write')
+    await hakki.addUserRoles('wild', 'reader')
+
+    t.false(await hakki.isAllowed('wild', 'files/y', ['read', 'delete']))
+    t.true(await hakki.isAllowed('wild', 'files/y', 'read'))
+    t.true(await hakki.isAllowed('wild', 'files/x', ['read', 'write']))
+    t.false(await hakki.isAllowed('wild', 'files/y', ['read', 'write']))
+
+    await hakki.allow('owner', 'files/*', '*')
+    await hakki.addUserRoles('wild-owner', 'owner')
+    t.true(await hakki.isAllowed('wild-owner', 'files/y', ['read', 'delete']))
+    t.false(await hakki.isAllowed('wild-owner', 'other/y', 'read'))
+  })
+
+  test.serial(`${type}: wildcard resources treat every other character literally`, async t => {
+    await hakki.allow('api', 'v1.admin/*', 'get')
+    await hakki.allow('api', 'a(*', 'get')
+    await hakki.allow('api', '*a*a*a*a*a*a*a', 'get')
+    await hakki.addUserRoles('literal', 'api')
+
+    t.true(await hakki.isAllowed('literal', 'v1.admin/x', 'get'))
+    t.false(await hakki.isAllowed('literal', 'v1Xadmin/x', 'get'))
+    t.true(await hakki.isAllowed('literal', 'a(b', 'get'))
+    t.false(await hakki.isAllowed('literal', 'zzz', 'get'))
+
+    const start = Date.now()
+    t.false(await hakki.isAllowed('literal', 'a'.repeat(2000) + 'b', 'get'))
+    t.true(Date.now() - start < 2000)
+  })
+
+  test.serial(`${type}: wildcard grants written by v3 are honoured, even mid-deploy`, async t => {
+    const { AllowModel } = models(type)
+    // a v3 write: no wildcard flag
+    const v3Allow = (role, resource, permission) =>
+      AllowModel.findOneAndUpdate({ role, resource, permission }, { role, resource, permission }, { upsert: true })
+
+    await v3Allow('legacy', 'legacy:*', 'read')
+    await v3Allow('legacy', 'plain', 'read')
+    await hakki.addUserRoles('legacy-user', 'legacy')
+
+    t.true(await hakki.isAllowed('legacy-user', 'legacy:1', 'read'))
+    t.false(await hakki.isAllowed('legacy-user', 'legacy:1', 'write'))
+
+    // a v3 instance writes another wildcard grant after v4 has already looked up wildcards
+    await v3Allow('legacy', 'late:*', 'write')
+    t.true(await hakki.isAllowed('legacy-user', 'late:1', 'write'))
+
+    if (type === 'mongoose') {
+      const flags = await AllowModel.find({ role: 'legacy' }, null, { lean: true })
+      t.deepEqual(
+        Object.fromEntries(flags.map(f => [f.resource, f.wildcard])),
+        { 'legacy:*': true, plain: false, 'late:*': true }
+      )
+    }
+  })
+
+  test.serial(`${type}: migrate prepares a v3 database`, async t => {
+    if (type === 'memory') {
+      await hakki.migrate()
+      t.pass()
+      return
+    }
+
+    const { AllowModel, RoleUserModel, RoleParentsModel } = models(type)
+    for (const model of [AllowModel, RoleUserModel, RoleParentsModel]) await model.collection.drop().catch(() => {})
+
+    // v3 layout: non-unique indexes, duplicate rows, no wildcard flags
+    await AllowModel.collection.createIndex({ role: 1, resource: 1, permission: 1 })
+    await RoleUserModel.collection.createIndex({ name: 1, userId: 1 })
+    await RoleParentsModel.collection.createIndex({ role: 1 })
+    await AllowModel.collection.insertMany([
+      { role: 'm', resource: 'r', permission: 'read' },
+      { role: 'm', resource: 'r', permission: 'read' },
+      { role: 'm', resource: 'w:*', permission: 'read' }
+    ])
+    await RoleUserModel.collection.insertMany([{ name: 'm', userId: 'mu' }, { name: 'm', userId: 'mu' }])
+    await RoleParentsModel.collection.insertMany([{ role: 'mc', parents: ['x'] }, { role: 'mc', parents: ['y', 'x'] }])
+
+    await hakki.migrate()
+    await hakki.migrate()
+
+    t.is(await AllowModel.countDocuments({ role: 'm' }), 2)
+    t.is(await RoleUserModel.countDocuments({ name: 'm' }), 1)
+    t.deepEqual((await RoleParentsModel.find({ role: 'mc' }, null, { lean: true })).map(d => d.parents.sort()), [['x', 'y']])
+    t.deepEqual(
+      (await AllowModel.find({ role: 'm' }, null, { lean: true })).map(d => [d.resource, d.wildcard]).sort(),
+      [['r', false], ['w:*', true]]
+    )
+
+    const names = async model => (await model.collection.indexes()).filter(i => i.unique).map(i => i.name)
+    t.deepEqual(await names(AllowModel), ['role_resource_permission_unique'])
+    t.deepEqual(await names(RoleUserModel), ['name_userId_unique'])
+    t.deepEqual(await names(RoleParentsModel), ['role_unique'])
+
+    await t.throwsAsync(AllowModel.collection.insertOne({ role: 'm', resource: 'r', permission: 'read' }), { code: 11000 })
+  })
+
+  test.serial(`${type}: concurrent migrate runs agree and lose nothing`, async t => {
+    if (type === 'memory') return t.pass()
+
+    const { AllowModel, RoleUserModel, RoleParentsModel } = models(type)
+    for (const model of [AllowModel, RoleUserModel, RoleParentsModel]) await model.collection.drop().catch(() => {})
+
+    await AllowModel.collection.createIndex({ role: 1, resource: 1, permission: 1 })
+    await RoleParentsModel.collection.createIndex({ role: 1 })
+    await AllowModel.collection.insertMany(Array.from({ length: 4 }, () => ({ role: 'c', resource: 'r', permission: 'read' })))
+    await RoleParentsModel.collection.insertMany([
+      { role: 'cc', parents: ['a'] },
+      { role: 'cc', parents: ['b'] },
+      { role: 'cc', parents: ['c', 'a'] }
+    ])
+
+    await Promise.all(Array.from({ length: 4 }, () => hakki.migrate()))
+
+    t.is(await AllowModel.countDocuments({ role: 'c' }), 1)
+    t.deepEqual((await RoleParentsModel.find({ role: 'cc' }, null, { lean: true })).map(d => d.parents.sort()), [['a', 'b', 'c']])
+  })
+
+  test.serial(`${type}: migrate rethrows unexpected errors while dropping indexes`, async t => {
+    if (type === 'memory') return t.pass()
+
+    const { AllowModel } = models(type)
+    const original = AllowModel.collection.dropIndex
+    AllowModel.collection.dropIndex = () => Promise.reject(Object.assign(new Error('unauthorized'), { code: 13 }))
+
+    try {
+      await t.throwsAsync(hakki.migrate(), { message: 'unauthorized' })
+    } finally {
+      AllowModel.collection.dropIndex = original
+    }
+  })
+
+  test.serial(`${type}: hakki-migrate command`, async t => {
+    if (type === 'memory') return t.pass()
+
+    const { RoleUserModel } = models(type)
+    await RoleUserModel.collection.drop().catch(() => {})
+    await RoleUserModel.collection.createIndex({ name: 1, userId: 1 })
+    await RoleUserModel.collection.insertMany([{ name: 'cli', userId: 'u' }, { name: 'cli', userId: 'u' }])
+
+    const run = (args, env = {}) => execFileAsync(process.execPath, [require.resolve('../bin/hakki-migrate.js'), ...args], { env: { ...process.env, MONGODB_URI: '', ...env } })
+
+    const ok = await run(['mongodb://localhost:27017/hakki_tests'])
+    t.regex(ok.stdout, /v4 layout/)
+    t.is(await RoleUserModel.countDocuments({ name: 'cli' }), 1)
+
+    const viaEnv = await run([], { MONGODB_URI: 'mongodb://localhost:27017/hakki_tests' })
+    t.regex(viaEnv.stdout, /v4 layout/)
+
+    const usage = await t.throwsAsync(run([]))
+    t.regex(usage.stderr, /usage: hakki-migrate/)
+
+    const failed = await t.throwsAsync(run(['not-a-mongodb-uri']))
+    t.regex(failed.stderr, /migration failed/)
+  })
+
+  test.serial(`${type}: migrate retries when a duplicate lands before the indexes are built`, async t => {
+    if (type === 'memory') return t.pass()
+
+    const { AllowModel } = models(type)
+    const original = AllowModel.createIndexes
+    let calls = 0
+
+    try {
+      AllowModel.createIndexes = function () {
+        calls++
+        if (calls === 1) return Promise.reject(Object.assign(new Error('E11000'), { code: 11000 }))
+        return original.apply(this, arguments)
+      }
+      await hakki.migrate()
+      t.is(calls, 2)
+
+      AllowModel.createIndexes = () => Promise.reject(Object.assign(new Error('E11000'), { code: 11000 }))
+      await t.throwsAsync(hakki.migrate({ attempts: 2 }), { message: 'E11000' })
+
+      AllowModel.createIndexes = () => Promise.reject(new Error('boom'))
+      await t.throwsAsync(hakki.migrate(), { message: 'boom' })
+    } finally {
+      AllowModel.createIndexes = original
+    }
+  })
+
+  test.serial(`${type}: query operators are rejected`, async t => {
+    await hakki.allow('admin', 'users', ['read', 'delete'])
+    await hakki.addUserRoles('alice', 'admin')
+
+    const operator = { $ne: null }
+    const calls = [
+      () => hakki.isAllowed(operator, 'users', 'delete'),
+      () => hakki.isAllowed('alice', operator, 'read'),
+      () => hakki.isAllowed('alice', 'users', [operator]),
+      () => hakki.hasRole({ $gt: '' }, 'admin'),
+      () => hakki.hasRole('alice', operator),
+      () => hakki.isRole(operator, 'admin'),
+      () => hakki.userRoles(operator),
+      () => hakki.roleUsers(operator),
+      () => hakki.roleUsersWithParentRoles(operator),
+      () => hakki.roleUsersIncludingInheritedRoles(operator),
+      () => hakki.addUserRoles(operator, 'admin'),
+      () => hakki.removeUserRoles(operator, 'admin'),
+      () => hakki.removeRole(operator),
+      () => hakki.removeResource(operator),
+      () => hakki.allow('admin', operator, 'read'),
+      () => hakki.allow({ roles: 'admin', allows: 'nope' }),
+      () => hakki.removeAllow(operator, 'users', 'read'),
+      () => hakki.allowedPermissions(operator, 'users'),
+      () => hakki.areAnyRolesAllowed([operator], 'users', ['read']),
+      () => hakki.whatResources(operator),
+      () => hakki.whatResources('admin', [operator]),
+      () => hakki.addRoleParents(operator, 'admin'),
+      () => hakki.removeRoleParents(operator),
+      () => hakki.removeRoleParents('admin', [operator]),
+      () => hakki.isAllowed(null, 'users', 'read'),
+      () => hakki.isAllowed(NaN, 'users', 'read')
+    ]
+
+    for (const call of calls) await t.throwsAsync(call, { instanceOf: TypeError })
+
+    t.true(await hakki.isAllowed('alice', 'users', 'delete'))
+    t.deepEqual(await hakki.whatResources('admin', 'read'), ['users'])
+  })
+
+  test.serial(`${type}: identifiers may be numbers, bigints or ObjectIds`, async t => {
+    const id = new mongoose.Types.ObjectId()
+
+    await hakki.allow('numeric', 'res', 'read')
+    await hakki.addUserRoles(id, 'numeric')
+    await hakki.addUserRoles(10n, 'numeric')
+
+    t.true(await hakki.isAllowed(id, 'res', 'read'))
+    t.true(await hakki.isAllowed(id.toHexString(), 'res', 'read'))
+    t.true(await hakki.isAllowed('10', 'res', 'read'))
+    t.false(await hakki.areAnyRolesAllowed([], 'res', 'read'))
+    t.true(await hakki.areAnyRolesAllowed('numeric', 'res', 'read'))
+    t.false(await hakki.hasRole(id, []))
+  })
+
+  test.serial(`${type}: allow accepts a single bulk request object`, async t => {
+    await hakki.allow({ roles: 'bulk', allows: [{ resources: 'res', permissions: ['a', 'b'] }] })
+    await hakki.addUserRoles('bulk-user', 'bulk')
+
+    t.true(await hakki.isAllowed('bulk-user', 'res', ['a', 'b']))
+  })
+
+  test.serial(`${type}: duplicate grants cannot widen permissions`, async t => {
+    await Promise.all(Array.from({ length: 20 }, () => hakki.allow('dup', 'res', 'read')))
+    await Promise.all(Array.from({ length: 20 }, () => hakki.addUserRoles('dup-user', 'dup')))
+    await models(type).AllowModel.findOneAndUpdate(
+      { role: 'dup', resource: 'res', permission: 'read' },
+      { role: 'dup', resource: 'res', permission: 'read' },
+      { upsert: true }
+    )
+
+    t.false(await hakki.isAllowed('dup-user', 'res', ['read', 'write']))
+    t.false(await hakki.areAnyRolesAllowed(['dup'], 'res', ['read', 'write']))
+    t.true(await hakki.areAnyRolesAllowed(['dup'], 'res', ['read']))
+    t.deepEqual(await hakki.userRoles('dup-user'), ['dup'])
+  })
+
+  test.serial(`${type}: inherited role lookups do not leak to sibling roles`, async t => {
+    await hakki.addRoleParents('c1', ['root', 'p2'])
+    await hakki.addRoleParents('c3', 'p2')
+    await hakki.addUserRoles('eve', 'c3')
+    await hakki.addUserRoles('carol', 'c1')
+
+    t.false(await hakki.isRole('eve', 'root'))
+    t.true(await hakki.isRole('eve', 'p2'))
+    t.true(await hakki.isRole('carol', 'root'))
+
+    await hakki.addRoleParents('r', 'gp')
+    await hakki.addRoleParents('sib', 'gp')
+    await hakki.addUserRoles('frank', 'sib')
+
+    t.deepEqual(await hakki.roleUsersIncludingInheritedRoles('r'), [])
+    t.deepEqual(await hakki.roleUsersIncludingInheritedRoles('gp'), ['frank'])
+  })
+
+  test.serial(`${type}: role parent cycles terminate`, async t => {
+    await hakki.allow('cycle-a', 'res', 'a')
+    await hakki.allow('cycle-b', 'res', 'b')
+    await hakki.addRoleParents('cycle-a', 'cycle-b')
+    await hakki.addRoleParents('cycle-b', 'cycle-a')
+    await hakki.addUserRoles('cyclist', 'cycle-a')
+
+    t.true(await hakki.isAllowed('cyclist', 'res', ['a', 'b']))
+    t.true(await hakki.isRole('cyclist', 'cycle-b'))
+    t.deepEqual((await hakki.roleUsersIncludingInheritedRoles('cycle-b')), ['cyclist'])
+  })
+
+  test.serial(`${type}: allowedPermissions handles special resource names`, async t => {
+    await hakki.allow('special', '__proto__', 'read')
+    await hakki.addUserRoles('special-user', 'special')
+
+    const perms = await hakki.allowedPermissions('special-user', ['__proto__', 'constructor'])
+
+    t.is(Object.getPrototypeOf(perms), Object.prototype)
+    t.deepEqual(Object.getOwnPropertyDescriptor(perms, '__proto__').value, ['read'])
+    t.deepEqual(perms.constructor, [])
+    t.is({}.read, undefined)
+  })
+
+  test.serial(`${type}: returned documents cannot mutate stored state`, async t => {
+    const doc = await hakki.addRoleParents('frozen', 'base')
+    doc.parents.push('admin')
+
+    await hakki.allow('admin', 'res', 'secret')
+    await hakki.addUserRoles('mutator', 'frozen')
+
+    t.false(await hakki.isAllowed('mutator', 'res', 'secret'))
   })
 
   test.serial(`${type} roleUsersIncludingInheritedRoles`, async t => {

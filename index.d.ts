@@ -6,6 +6,7 @@ type AccessRule = {
   role: string
   resource: string
   permission: string
+  wildcard?: boolean
 }
 
 type RoleParents = {
@@ -16,6 +17,9 @@ type RoleParents = {
 type User = {
   userId: string
 }
+
+/** User ids may be strings, finite numbers, bigints or ObjectIds; they are stored as strings. */
+type Id = string | number | bigint | { toHexString(): string }
 
 type DeletionResponse = {
   acknowledged: boolean
@@ -35,15 +39,15 @@ interface AccessRuleDocument extends AccessRule, Document {}
 interface UserDocument extends User, Document {}
 
 type hakki = {
-  addUserRoles(userId: string, roles: string | string[]): Promise<UserDocument>
+  addUserRoles(userId: Id, roles: string | string[]): Promise<UserDocument>
 
-  removeUserRoles(userId: string, roles: string | string[]): Promise<void>
+  removeUserRoles(userId: Id, roles: string | string[]): Promise<void>
 
-  userRoles(userId: string): Promise<string[]>
+  userRoles(userId: Id): Promise<string[]>
 
-  roleUsers(role: string): Promise<string[]>
+  roleUsers(role: string | string[]): Promise<string[]>
 
-  hasRole(userId: string, role: string | string[]): Promise<boolean>
+  hasRole(userId: Id, role: string | string[]): Promise<boolean>
 
   addRoleParents(role: string, parents: string | string[]): Promise<RoleParentsDocument>
 
@@ -69,21 +73,24 @@ type hakki = {
     permissions: string | string[]
   ): Promise<DeletionResponse[]>
 
-  allowedPermissions<T extends string, U = { [K in T]: string[] }>(userId: string, resources: T | T[]): Promise<U>
+  allowedPermissions<T extends string, U = { [K in T]: string[] }>(userId: Id, resources: T | T[]): Promise<U>
 
-  isAllowed(userId: string, resource: string, permissions: string | string[]): Promise<boolean>
+  isAllowed(userId: Id, resource: string, permissions: string | string[]): Promise<boolean>
 
-  areAnyRolesAllowed(roles: string[], resource: string, permissions: string[]): Promise<boolean>
+  areAnyRolesAllowed(roles: string | string[], resource: string, permissions: string | string[]): Promise<boolean>
 
-  whatResources(role: string | string[], permissions: string | string[]): Promise<string[] | Record<string, string[]>>
+  whatResources(role: string | string[], permissions?: string | string[]): Promise<string[] | Record<string, string[]>>
 
-  isRole(userId: string, role: string): Promise<boolean>
+  isRole(userId: Id, role: string | string[]): Promise<boolean>
 
   getDistinctRoles(): Promise<string[]>
 
   getDistinctPermissions(): Promise<string[]>
 
-  roleUsersWithParentRoles(role: string): Promise<string[]>
+  /** Prepares a v3 database for v4 on the mongoose backend; a no-op in memory. */
+  migrate(opts?: { attempts?: number }): Promise<void>
+
+  roleUsersWithParentRoles(role: string | string[]): Promise<string[]>
 
   roleUsersIncludingInheritedRoles(role: string | string[]): Promise<string[]>
 }

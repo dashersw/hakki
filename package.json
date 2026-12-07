@@ -4,6 +4,9 @@
   "description": "An opinionated, modern, and scalable alternative to node_acl.",
   "main": "index.js",
   "types": "index.d.ts",
+  "bin": {
+    "hakki-migrate": "bin/hakki-migrate.js"
+  },
   "scripts": {
     "coverage": "nyc report",
     "test": "nyc --check-coverage --lines 100 ava --verbose",
@@ -53,7 +56,7 @@
     }
   },
   "dependencies": {
-    "lodash": "4.17.21"
+    "lodash": "^4.18.1"
   },
   "engines": {
     "node": ">=20.19.0"

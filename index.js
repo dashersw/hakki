@@ -1,83 +1,82 @@
+const { toId, toList, wildcardMatch } = require('./lib/util')
+
 let AllowModel
 let RoleUserModel
 let RoleParentsModel
 let UserModel
+let migrateBackend
 
 const upsertOpts = { upsert: true, returnDocument: 'after', lean: true }
 const upsert = model => doc => model.findOneAndUpdate(doc, doc, upsertOpts)
 
 async function addUserRoles (userId, roles) {
-  if (!Array.isArray(roles)) roles = [roles]
+  userId = toId(userId, 'userId')
+  roles = toList(roles, 'role')
 
-  roles = roles.map(r => ({ name: r, userId }))
-
-  const updates = roles.map(upsert(RoleUserModel))
-  await Promise.all(updates)
+  await Promise.all(roles.map(name => upsert(RoleUserModel)({ name, userId })))
 
   return upsert(UserModel)({ userId })
 }
 
 async function removeUserRoles (userId, roles) {
-  if (!Array.isArray(roles)) roles = [roles]
+  userId = toId(userId, 'userId')
+  roles = toList(roles, 'role')
 
-  roles = roles.map(r => ({ name: r, userId }))
-
-  const updates = roles.map(r => RoleUserModel.deleteMany(r))
-  await Promise.all(updates)
+  await RoleUserModel.deleteMany({ userId, name: { $in: roles } })
 }
 
 async function userRoles (userId) {
-  // return roles
+  userId = toId(userId, 'userId')
+
   const roles = await RoleUserModel.find({ userId }, null, { lean: true })
   return roles.map(r => r.name)
 }
 
 async function roleUsers (role) {
-  // return user ids
-  const roles = await RoleUserModel.getUsersWithRole(role)
+  const roles = await RoleUserModel.getUsersWithRole(toList(role, 'role'))
 
   return (roles && roles[0] && roles[0].users) || []
 }
 
 async function roleUsersWithParentRoles (role) {
-  // return user ids
-  const result = await RoleUserModel.getUsersWithParentRole(role)
+  const result = await RoleUserModel.getUsersWithParentRole(toList(role, 'role'))
 
   return (result && result[0] && result[0].users) || []
 }
 
 async function roleUsersIncludingInheritedRoles (role) {
-  // return user ids
-  const roles = Array.isArray(role) ? role : [role]
+  const roles = toList(role, 'role')
 
-  const result = await RoleUserModel.getUsersIncludingInheritedRoles(roles)
+  const children = await getAllChildrenRoles(roles)
 
-  return (result && result[0] && result[0].users) || []
+  return RoleUserModel.distinct('userId', { name: { $in: [...new Set([...roles, ...children])] } })
 }
 
 async function hasRole (userId, role) {
-  // boolean
-  const query = { userId, name: role }
+  userId = toId(userId, 'userId')
+  const roles = toList(role, 'role')
 
-  if (Array.isArray(role)) query.name = { $in: role }
+  if (!roles.length) return false
 
-  role = await RoleUserModel.findOne(query, null, { lean: true })
+  const found = await RoleUserModel.findOne({ userId, name: { $in: roles } }, null, { lean: true })
 
-  return !!role
+  return !!found
 }
 
-async function getAllParentRoles (role) {
-  const graph = await RoleParentsModel.getAllParentRolesOfRole(role)
+async function getAllParentRoles (roles) {
+  if (!roles.length) return []
+
+  const graph = await RoleParentsModel.getAllParentRolesOfRole(roles)
 
   if (!graph[0]) return []
 
   return graph[0].allParentRoles.flat()
 }
 
-async function getAllChildrenRoles (role) {
-  if (!Array.isArray(role)) role = [role]
+async function getAllChildrenRoles (roles) {
+  if (!roles.length) return []
 
-  const graph = await RoleParentsModel.getAllChildrenRolesOfRole(role)
+  const graph = await RoleParentsModel.getAllChildrenRolesOfRole(roles)
 
   if (!graph[0]) return []
 
@@ -85,63 +84,88 @@ async function getAllChildrenRoles (role) {
 }
 
 async function isRole (userId, role) {
-  const userHasRole = await hasRole(userId, role)
-  if (userHasRole) return true
+  userId = toId(userId, 'userId')
+  if (role === undefined || role === null) return false
 
-  const parentRoles = await getAllChildrenRoles(role)
+  const roles = toList(role, 'role')
 
-  return hasRole(userId, parentRoles)
+  if (await hasRole(userId, roles)) return true
+
+  const childRoles = await getAllChildrenRoles(roles)
+
+  return hasRole(userId, childRoles)
 }
 
 async function addRoleParents (role, parents = []) {
-  if (!Array.isArray(parents)) parents = [parents]
+  role = toId(role, 'role')
+  parents = toList(parents, 'parent role')
 
   return RoleParentsModel.findOneAndUpdate({ role }, { $addToSet: { parents: { $each: parents } } }, upsertOpts)
 }
 
 async function removeRoleParents (role, parents) {
+  role = toId(role, 'role')
+
   if (arguments.length == 1) {
     return RoleParentsModel.deleteMany({ role })
   }
 
-  if (!Array.isArray(parents)) parents = [parents]
+  parents = toList(parents, 'parent role')
 
   return RoleParentsModel.findOneAndUpdate({ role }, { $pullAll: { parents } }, upsertOpts)
 }
 
 async function removeRole (role) {
+  role = toId(role, 'role')
+
   await RoleUserModel.deleteMany({ name: role })
   await AllowModel.deleteMany({ role })
 }
 
 async function removeResource (resource) {
+  resource = toId(resource, 'resource')
+
   await AllowModel.deleteMany({ resource })
 }
 
+function isBulkRequest (value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 async function allow (roles, resources, permissions) {
-  if (arguments.length == 1 && Array.isArray(roles)) {
-    const calls = roles.map(roleAllows =>
-      roleAllows.allows.map(allowDoc => allow(roleAllows.roles, allowDoc.resources, allowDoc.permissions))
-    )
+  if (arguments.length == 1 && (isBulkRequest(roles) || (Array.isArray(roles) && roles.every(isBulkRequest)))) {
+    const requests = Array.isArray(roles) ? roles : [roles]
+
+    const calls = requests.map(request => {
+      if (!Array.isArray(request.allows)) throw new TypeError('hakki: allows must be an array')
+
+      return request.allows.map(allowDoc => allow(request.roles, allowDoc.resources, allowDoc.permissions))
+    })
 
     return Promise.all(calls.flat())
   }
 
-  if (!Array.isArray(roles)) roles = [roles]
-  if (!Array.isArray(resources)) resources = [resources]
-  if (!Array.isArray(permissions)) permissions = [permissions]
+  roles = toList(roles, 'role')
+  resources = toList(resources, 'resource')
+  permissions = toList(permissions, 'permission')
 
   const updates = roles.flatMap(role =>
-    resources.flatMap(resource => permissions.map(permission => upsert(AllowModel)({ role, resource, permission })))
+    resources.flatMap(resource =>
+      permissions.map(permission => {
+        const doc = { role, resource, permission }
+
+        return AllowModel.findOneAndUpdate(doc, { ...doc, wildcard: resource.includes('*') }, upsertOpts)
+      })
+    )
   )
 
   return Promise.all(updates)
 }
 
 async function removeAllow (roles, resources, permissions) {
-  if (!Array.isArray(roles)) roles = [roles]
-  if (!Array.isArray(resources)) resources = [resources]
-  if (!Array.isArray(permissions)) permissions = [permissions]
+  roles = toList(roles, 'role')
+  resources = toList(resources, 'resource')
+  permissions = toList(permissions, 'permission')
 
   const updates = roles.flatMap(role =>
     resources.flatMap(resource => permissions.map(permission => AllowModel.deleteMany({ role, resource, permission })))
@@ -150,82 +174,89 @@ async function removeAllow (roles, resources, permissions) {
   return Promise.all(updates)
 }
 
-async function allowedPermissions (userId, resources) {
-  // returns array of objects
-  if (!Array.isArray(resources)) resources = [resources]
-
+/**
+ * Every role the user holds, directly or through role parents.
+ */
+async function effectiveRolesOfUser (userId) {
   const roles = await RoleUserModel.find({ userId }, 'name', { lean: true })
-  let roleNames = roles.map(r => r.name)
+  const roleNames = roles.map(r => r.name)
   const parents = await getAllParentRoles(roleNames)
-  roleNames = roleNames.concat(parents)
 
-  const permissions = await AllowModel.getAllPermissionsForResourcesAndRoles(resources, roleNames)
+  return [...new Set([...roleNames, ...parents])]
+}
 
-  if (!permissions[0]) permissions[0] = []
+async function allowedPermissions (userId, resources) {
+  userId = toId(userId, 'userId')
+  resources = toList(resources, 'resource')
 
-  resources.forEach(r => (permissions[0][r] = permissions[0][r] || []))
+  const roleNames = await effectiveRolesOfUser(userId)
 
-  return permissions[0]
+  const granted = new Map(resources.map(r => [r, new Set()]))
+
+  if (roleNames.length) {
+    const grants = await AllowModel.getGrantsForResources(roleNames, resources)
+    grants.forEach(g => granted.get(g.resource)?.add(g.permission))
+  }
+
+  return Object.fromEntries([...granted].map(([resource, perms]) => [resource, [...perms]]))
 }
 
 async function isAllowed (userId, resource, permissions) {
-  // boolean all permissions
-  if (!Array.isArray(permissions)) permissions = [permissions]
+  userId = toId(userId, 'userId')
+  resource = toId(resource, 'resource')
+  permissions = toList(permissions, 'permission')
 
-  const roles = await RoleUserModel.find({ userId }, 'name', { lean: true })
-  let roleNames = roles.map(r => r.name)
-  const parents = await getAllParentRoles(roleNames)
-  roleNames = roleNames.concat(parents)
+  if (!permissions.length) return false
 
-  let hasWildcardAccess = await AllowModel.countDocuments({
-    resource,
-    role: { $in: roleNames },
-    permission: '*'
-  })
+  const roleNames = await effectiveRolesOfUser(userId)
 
-  if (hasWildcardAccess) return true
+  if (!roleNames.length) return false
 
-  const allowCount = await AllowModel.countDocuments({
-    resource,
-    role: { $in: roleNames },
-    permission: { $in: permissions }
-  })
+  const granted = new Set()
 
-  if (allowCount) return allowCount >= permissions.length
+  // Exact grants answer almost every check with one indexed lookup; wildcard grants are
+  // fetched only when the exact ones fall short.
+  const exact = await AllowModel.getGrantsForResources(roleNames, [resource])
 
-  const wildcardResourceAllows = await AllowModel.find(
-    {
-      resource: /\*/,
-      role: { $in: roleNames },
-      permission: { $in: permissions }
-    },
-    null,
-    { lean: true }
-  )
+  for (const grant of exact) {
+    if (grant.permission === '*') return true
+    granted.add(grant.permission)
+  }
 
-  if (!wildcardResourceAllows.length) return false
+  if (permissions.every(p => granted.has(p))) return true
 
-  hasWildcardAccess = wildcardResourceAllows.some(a =>
-    new RegExp(`^${a.resource.replace(/\*/g, '.+')}$`).test(resource)
-  )
+  const wildcards = await AllowModel.getWildcardGrants(roleNames)
 
-  return hasWildcardAccess
+  for (const grant of wildcards) {
+    if (!wildcardMatch(grant.resource, resource)) continue
+    if (grant.permission === '*') return true
+
+    granted.add(grant.permission)
+  }
+
+  return permissions.every(p => granted.has(p))
 }
 
 async function areAnyRolesAllowed (roles, resource, permissions) {
-  // boolean
+  roles = toList(roles, 'role')
+  resource = toId(resource, 'resource')
+  permissions = toList(permissions, 'permission')
+
+  if (!roles.length || !permissions.length) return false
+
   const allowed = await AllowModel.areAnyRolesAllowed(roles, resource, permissions)
 
   return !!allowed.length
 }
 
 async function whatResources (role, permissions) {
-  // return resources role has perm over
-  if (!Array.isArray(role)) role = [role]
-  const parents = await getAllParentRoles(role)
-  role = role.concat(parents)
+  let roles = toList(role, 'role')
+  if (permissions !== undefined && permissions !== null) permissions = toList(permissions, 'permission')
 
-  const allow = await AllowModel.getAllowedPermissionsOfRoles(role, permissions)
+  const parents = await getAllParentRoles(roles)
+  roles = [...new Set([...roles, ...parents])]
+
+  const allow = await AllowModel.getAllowedPermissionsOfRoles(roles, permissions)
 
   if (allow.length == 0) return allow
 
@@ -235,6 +266,16 @@ async function whatResources (role, permissions) {
 /**
  * Returns all the unique roles
  */
+/**
+ * Prepares a v3 database for v4 (mongoose backend; a no-op in memory). Removes duplicate
+ * rows, drops the v3 indexes, flags wildcard grants and builds the v4 indexes, cleaning up
+ * again and retrying if a v3 instance writes a duplicate in the meantime. Safe to run
+ * repeatedly.
+ */
+async function migrate (opts) {
+  return migrateBackend(opts)
+}
+
 async function getDistinctRoles () {
   return AllowModel.distinct('role')
 }
@@ -266,7 +307,8 @@ const methods = {
   whatResources,
   isRole,
   getDistinctRoles,
-  getDistinctPermissions
+  getDistinctPermissions,
+  migrate
 }
 
 function init (opts = { backend: 'memory' }) {
@@ -276,6 +318,7 @@ function init (opts = { backend: 'memory' }) {
   RoleUserModel = models.RoleUserModel
   RoleParentsModel = models.RoleParentsModel
   UserModel = models.UserModel
+  migrateBackend = models.migrate
 
   return init
 }
