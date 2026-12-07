@@ -1,6 +1,6 @@
 {
   "name": "hakki",
-  "version": "3.0.2",
+  "version": "4.0.0",
   "description": "An opinionated, modern, and scalable alternative to node_acl.",
   "main": "index.js",
   "types": "index.d.ts",
